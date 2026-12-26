@@ -1,0 +1,249 @@
+Changes to melonDS for Pladovia (2026-12-22). The DSi key constants in src/DSi.cpp, src/DSi_AES.cpp and
+src/DSi_NAND.cpp are already removed in the source archive (melonDS-16f127dbb587a73371827ce79689c5d237c4b59b-pladovia.zip);
+this file contains the other change: the software 3D renderer shares the scanlines between threads.
+
+diff --git a/src/GPU3D_Soft.cpp b/src/GPU3D_Soft.cpp
+index e6202700..ff53e41d 100644
+--- a/src/GPU3D_Soft.cpp
++++ b/src/GPU3D_Soft.cpp
+@@ -22,6 +22,10 @@
+ #include <stdio.h>
+ #include <string.h>
+ #include "NDS.h"
++#include <algorithm>
++#ifdef __ANDROID__
++#include <sched.h>
++#endif
+ #include "GPU.h"
+ 
+ namespace melonDS
+@@ -42,6 +46,16 @@ void SoftRenderer3D::StopRenderThread()
+         Platform::Thread_Wait(RenderThread);
+         Platform::Thread_Free(RenderThread);
+         RenderThread = nullptr;
++
++        HelpersRunning = false;
++        Platform::Semaphore_Post(Sema_Help, NumHelpers);
++        for (auto& helper : Helpers)
++        {
++            Platform::Thread_Wait(helper);
++            Platform::Thread_Free(helper);
++            helper = nullptr;
++        }
++        Platform::Semaphore_Reset(Sema_Help);
+     }
+ }
+ 
+@@ -51,6 +65,10 @@ void SoftRenderer3D::SetupRenderThread()
+     {
+         if (!RenderThreadRunning.load(std::memory_order_relaxed))
+         { // If the render thread isn't already running...
++            HelpersRunning = true;
++            for (int i = 0; i < NumHelpers; i++)
++                Helpers[i] = Platform::Thread_Create([this, i]() { HelperFunc(i); });
++
+             RenderThreadRunning = true; // "Time for work, render thread!"
+             RenderThread = Platform::Thread_Create([this]() {
+                 RenderThreadFunc();
+@@ -101,6 +119,7 @@ SoftRenderer3D::SoftRenderer3D(melonDS::GPU3D& gpu3D, SoftRenderer& parent) noex
+     Sema_RenderStart = Platform::Semaphore_Create();
+     Sema_RenderDone = Platform::Semaphore_Create();
+     Sema_ScanlineCount = Platform::Semaphore_Create();
++    Sema_Help = Platform::Semaphore_Create();
+ 
+     RenderThreadRunning = false;
+     RenderThreadRendering = false;
+@@ -114,6 +133,7 @@ SoftRenderer3D::~SoftRenderer3D()
+     Platform::Semaphore_Free(Sema_RenderStart);
+     Platform::Semaphore_Free(Sema_RenderDone);
+     Platform::Semaphore_Free(Sema_ScanlineCount);
++    Platform::Semaphore_Free(Sema_Help);
+ }
+ 
+ void SoftRenderer3D::Reset()
+@@ -1394,11 +1414,11 @@ void SoftRenderer3D::RenderPolygonScanline(RendererPolygon* rp, s32 y)
+     rp->XR = rp->SlopeR.Step();
+ }
+ 
+-void SoftRenderer3D::RenderScanline(s32 y, int npolys)
++void SoftRenderer3D::RenderScanline(RendererPolygon* list, s32 y, int npolys)
+ {
+     for (int i = 0; i < npolys; i++)
+     {
+-        RendererPolygon* rp = &PolygonList[i];
++        RendererPolygon* rp = &list[i];
+         Polygon* polygon = rp->PolyData;
+ 
+         if (y >= polygon->YTop && (y < polygon->YBottom || (y == polygon->YTop && polygon->YBottom == polygon->YTop)))
+@@ -1718,11 +1738,47 @@ void SoftRenderer3D::RenderPolygons(bool threaded, Polygon** polygons, int npoly
+         SetupPolygon(&PolygonList[j++], polygons[i]);
+     }
+ 
+-    RenderScanline(0, j);
++    bool share = threaded && HelpersRunning.load(std::memory_order_relaxed);
++    for (int i = 0; share && i < j; i++)
++        // the stencil buffer of shadow masks depends on the order of the scanlines
++        if (PolygonList[i].PolyData->IsShadowMask) share = false;
++
++    if (share)
++    {
++        NumFramePolygons = j;
++        for (auto& done : LineDone) done.store(false, std::memory_order_relaxed);
++        NextLine = 0;
++        FrameOpen = true;
++        Platform::Semaphore_Post(Sema_Help, NumHelpers);
++
++        Worker& worker = Workers[NumHelpers];
++        StartWorker(worker);
++        s32 y = 1;
++        bool more = true;
++        while (y < 192)
++        {
++            if (more) more = RenderNextLines(worker);
++            else std::this_thread::yield();
++            // the final pass needs the scanlines above and below
++            while (y < 192 && LineDone[y - 1].load(std::memory_order_acquire) && LineDone[y].load(std::memory_order_acquire))
++            {
++                ScanlineFinalPass(y - 1);
++                Platform::Semaphore_Post(Sema_ScanlineCount);
++                y++;
++            }
++        }
++        FrameOpen = false;
++        while (HelpersActive != 0) std::this_thread::yield();
++        ScanlineFinalPass(191);
++        Platform::Semaphore_Post(Sema_ScanlineCount);
++        return;
++    }
++
++    RenderScanline(PolygonList, 0, j);
+ 
+     for (s32 y = 1; y < 192; y++)
+     {
+-        RenderScanline(y, j);
++        RenderScanline(PolygonList, y, j);
+         ScanlineFinalPass(y-1);
+ 
+         if (threaded)
+@@ -1737,6 +1793,68 @@ void SoftRenderer3D::RenderPolygons(bool threaded, Polygon** polygons, int npoly
+         Platform::Semaphore_Post(Sema_ScanlineCount);
+ }
+ 
++void SoftRenderer3D::StartWorker(Worker& worker) const
++{
++    std::copy(PolygonList, PolygonList + NumFramePolygons, worker.Polygons);
++    worker.Line = 0;
++}
++
++void SoftRenderer3D::SkipScanline(Worker& worker, s32 y) const
++{
++    for (int i = 0; i < NumFramePolygons; i++)
++    {
++        RendererPolygon* rp = &worker.Polygons[i];
++        const Polygon* polygon = rp->PolyData;
++        // a polygon that ends on this scanline is not needed any more
++        if (y < polygon->YTop || y >= polygon->YBottom) continue;
++
++        // same steps as in RenderPolygonScanline
++        if (y >= polygon->Vertices[rp->NextVL]->FinalPosition[1] && rp->CurVL != polygon->VBottom)
++            SetupPolygonLeftEdge(rp, y);
++        if (y >= polygon->Vertices[rp->NextVR]->FinalPosition[1] && rp->CurVR != polygon->VBottom)
++            SetupPolygonRightEdge(rp, y);
++        rp->XL = rp->SlopeL.Step();
++        rp->XR = rp->SlopeR.Step();
++    }
++}
++
++bool SoftRenderer3D::RenderNextLines(Worker& worker)
++{
++    s32 first = NextLine.fetch_add(LinesPerJob);
++    if (first >= 192) return false;
++    while (worker.Line < first) SkipScanline(worker, worker.Line++);
++    for (s32 y = first; y < first + LinesPerJob; y++)
++    {
++        RenderScanline(worker.Polygons, y, NumFramePolygons);
++        worker.Line++;
++        LineDone[y].store(true, std::memory_order_release);
++    }
++    return true;
++}
++
++void SoftRenderer3D::HelperFunc(int index)
++{
++#ifdef __ANDROID__
++    // helpers may use every processor core, even if the emulation thread is bound to the fast ones
++    cpu_set_t all;
++    CPU_ZERO(&all);
++    for (int i = 0; i < 32; i++) CPU_SET(i, &all);
++    sched_setaffinity(0, sizeof(all), &all);
++#endif
++    for (;;)
++    {
++        Platform::Semaphore_Wait(Sema_Help);
++        if (!HelpersRunning) return;
++        HelpersActive++;
++        if (FrameOpen)
++        {
++            StartWorker(Workers[index]);
++            while (RenderNextLines(Workers[index])) {}
++        }
++        HelpersActive--;
++    }
++}
++
+ void SoftRenderer3D::FinishRendering()
+ {
+     if (RenderThreadRunning.load(std::memory_order_relaxed) && !GPU3D.AbortFrame)
+diff --git a/src/GPU3D_Soft.h b/src/GPU3D_Soft.h
+index f6034f26..52b66d72 100644
+--- a/src/GPU3D_Soft.h
++++ b/src/GPU3D_Soft.h
+@@ -445,6 +445,30 @@ private:
+     };
+ 
+     RendererPolygon PolygonList[2048];
++
++    // Pladovia (2026-12-22): scanlines of a frame are shared between the render thread and helper threads.
++    // Every thread steps through its own copy of the polygon edges, so the result is identical.
++    static constexpr int NumHelpers = 2;
++    static constexpr int LinesPerJob = 2;
++    struct Worker
++    {
++        RendererPolygon Polygons[2048];
++        s32 Line; // next scanline the edges are prepared for
++    };
++    Worker Workers[NumHelpers + 1];
++    Platform::Thread* Helpers[NumHelpers] {};
++    Platform::Semaphore* Sema_Help;
++    std::atomic_bool HelpersRunning {false};
++    std::atomic_bool FrameOpen {false};
++    std::atomic_int HelpersActive {0};
++    std::atomic_int NextLine {192};
++    std::atomic_bool LineDone[192];
++    int NumFramePolygons = 0;
++
++    void HelperFunc(int index);
++    bool RenderNextLines(Worker& worker);
++    void StartWorker(Worker& worker) const;
++    void SkipScanline(Worker& worker, s32 y) const;
+     void TextureLookup(u32 texparam, u32 texpal, s16 s, s16 t, u16* color, u8* alpha) const;
+     u32 RenderPixel(const Polygon* polygon, u8 vr, u8 vg, u8 vb, s16 s, s16 t) const;
+     void PlotTranslucentPixel(u32 pixeladdr, u32 color, u32 z, u32 polyattr, u32 shadow);
+@@ -453,7 +477,7 @@ private:
+     void SetupPolygon(RendererPolygon* rp, Polygon* polygon) const;
+     void RenderShadowMaskScanline(RendererPolygon* rp, s32 y);
+     void RenderPolygonScanline(RendererPolygon* rp, s32 y);
+-    void RenderScanline(s32 y, int npolys);
++    void RenderScanline(RendererPolygon* list, s32 y, int npolys);
+     u32 CalculateFogDensity(u32 pixeladdr) const;
+     void ScanlineFinalPass(s32 y);
+     void ClearBuffers();
+@@ -486,7 +510,7 @@ private:
+     // bit24-29: polygon ID for opaque pixels
+ 
+     u8 StencilBuffer[256*2];
+-    bool PrevIsShadowMask;
++    std::atomic_bool PrevIsShadowMask;
+ 
+     bool Enabled;
+ 
